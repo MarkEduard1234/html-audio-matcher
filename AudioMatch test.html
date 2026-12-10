@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>AudioMatch test</title>
+<meta name="claude:search" content="AudioMatch test: an offline audio comparison tool. Pick a reference recording and many candidate files; it decodes each one sequentially, computes chroma and spectral features, aligns by cross-correlation, and ranks matches with a sortable table and CSV/JSON export.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--mut:#666;--card:#f3f3f1;--ac:#2a6df4;--bd:#d8d8d4;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#16171a;--fg:#e8e8e6;--mut:#9a9a96;--card:#202226;--ac:#6b9bff;--bd:#33363c}}
+:root[data-theme="dark"]{--bg:#16171a;--fg:#e8e8e6;--mut:#9a9a96;--card:#202226;--ac:#6b9bff;--bd:#33363c}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px system-ui,sans-serif;padding:12px}
+h1{font-size:18px;margin:0 0 8px}.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:10px;margin-bottom:10px}
+label{display:block;margin:4px 0;color:var(--mut)}button,input[type=file]{font:inherit;color:var(--fg)}
+button{background:var(--ac);color:#fff;border:0;border-radius:8px;padding:8px 12px;margin:4px 4px 0 0}button.s{background:var(--card);color:var(--fg);border:1px solid var(--bd)}
+.w{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:12px}th,td{padding:5px 7px;border-bottom:1px solid var(--bd);text-align:left;white-space:nowrap}
+th{cursor:pointer;color:var(--mut)}tr.r{cursor:pointer}tr.r:hover{background:var(--card)}canvas{width:100%;height:90px;display:block;background:var(--card);border-radius:8px;margin-top:6px}
+#st{color:var(--mut);margin-top:6px}.e{color:#d33}small{color:var(--mut)}
+</style></head><body>
+<h1>AudioMatch — test build</h1>
+<div class="card">
+<label>Reference <input type="file" id="ref" accept="audio/*,.wav,.flac,.ogg,.opus,.mp3"></label>
+<label>Candidates (files) <input type="file" id="cf" multiple accept="audio/*,.wav,.flac,.ogg,.opus,.mp3"></label>
+<label>Candidates (folder) <input type="file" id="cd" webkitdirectory multiple></label>
+<button id="go">Analyze</button><button class="s" id="cancel">Cancel</button><button class="s" id="csv">CSV</button><button class="s" id="json">JSON</button>
+<div id="st">Pick a reference and candidates.</div></div>
+<div class="card w"><table id="t"><thead></thead><tbody></tbody></table></div>
+<div class="card" id="vis" hidden><b id="vt"></b><canvas id="cv" width="900" height="180"></canvas>
+<div><button class="s" id="pr">▶ Reference</button><button class="s" id="pc">▶ Candidate</button><button class="s" id="ps">■ Stop</button></div>
+<small>Top: reference. Bottom: candidate shifted by the estimated offset.</small></div>
+<small>Scores are similarity measures, not probabilities. Decoding uses the browser's native decoder (WAV/MP3/FLAC/OGG/Opus support varies by browser); features are computed on mono audio at 11025 Hz. Nothing is uploaded.</small>
+<script>
+const SR=11025,N=2048,H=512,VER='0.1-test';
+const $=id=>document.getElementById(id);
+const win=Float32Array.from({length:N},(_,i)=>.5-.5*Math.cos(2*Math.PI*i/N));
+const TC=Float32Array.from({length:N/2},(_,i)=>Math.cos(-2*Math.PI*i/N)),TS=Float32Array.from({length:N/2},(_,i)=>Math.sin(-2*Math.PI*i/N));
+function fft(re,im,tw){const n=re.length;for(let i=1,j=0;i<n;i++){let b=n>>1;for(;j&b;b>>=1)j^=b;j^=b;if(i<j){let t=re[i];re[i]=re[j];re[j]=t;t=im[i];im[i]=im[j];im[j]=t}}
+for(let l=2;l<=n;l<<=1){const st=n/l,h=l>>1;for(let i=0;i<n;i+=l)for(let k=0;k<h;k++){let c,s;if(tw){c=Math.cos(-2*Math.PI*k/l);s=Math.sin(-2*Math.PI*k/l)}else{c=TC[k*st];s=TS[k*st]}const u=i+k,v=u+h,tr=re[v]*c-im[v]*s,ti=re[v]*s+im[v]*c;re[v]=re[u]-tr;im[v]=im[u]-ti;re[u]+=tr;im[u]+=ti}}}
+// bin maps
+const NB=16,pcOf=new Int8Array(N/2).fill(-1),bandOf=new Int8Array(N/2).fill(-1);
+for(let k=1;k<N/2;k++){const f=k*SR/N;if(f>=65&&f<=2000)pcOf[k]=((Math.round(12*Math.log2(f/440))+69)%12+12)%12;if(f>=60&&f<=5000)bandOf[k]=Math.min(NB-1,Math.floor(NB*Math.log(f/60)/Math.log(5000/60)))}
+function features(x){const F=Math.max(0,Math.floor((x.length-N)/H)+1),ch=new Float32Array(F*12),bd=new Float32Array(F*NB),env=new Float32Array(F);
+const re=new Float32Array(N),im=new Float32Array(N);
+for(let f=0;f<F;f++){const o=f*H;let e=0;for(let i=0;i<N;i++){re[i]=x[o+i]*win[i];im[i]=0;e+=re[i]*re[i]}env[f]=Math.sqrt(e/N);fft(re,im);
+const c=ch.subarray(f*12,f*12+12),b=bd.subarray(f*NB,f*NB+NB);
+for(let k=1;k<N/2;k++){const m=Math.log1p(100*Math.hypot(re[k],im[k])/N*8);if(pcOf[k]>=0)c[pcOf[k]]+=m;if(bandOf[k]>=0)b[bandOf[k]]+=m}
+norm(c);norm(b)}
+return{ch,bd,env,F}}
+function norm(v){let s=0;for(const a of v)s+=a*a;s=Math.sqrt(s);if(s<1e-6){v.fill(0);return}for(let i=0;i<v.length;i++)v[i]/=s}
+function xcorr(a,b){let M=1;while(M<a.length+b.length)M<<=1;const ar=new Float32Array(M),ai=new Float32Array(M),br=new Float32Array(M),bi=new Float32Array(M);
+const ma=a.reduce((s,v)=>s+v,0)/a.length,mb=b.reduce((s,v)=>s+v,0)/b.length;a.forEach((v,i)=>ar[i]=v-ma);b.forEach((v,i)=>br[i]=v-mb);
+fft(ar,ai,1);fft(br,bi,1);for(let i=0;i<M;i++){const r=ar[i]*br[i]+ai[i]*bi[i],q=ai[i]*br[i]-ar[i]*bi[i];ar[i]=r;ai[i]=-q}
+fft(ar,ai,1);let best=-1e30,bk=0;for(let i=0;i<M;i++){const k=i>M/2?i-M:i;if(k<-(b.length-1)||k>a.length-1)continue;if(ar[i]>best){best=ar[i];bk=k}}return bk}
+function cosv(a,ao,b,bo,n){let d=0;for(let i=0;i<n;i++)d+=a[ao+i]*b[bo+i];return d}
+function compare(R,C,rx,cx){const k=xcorr(R.env,C.env);// ref[i+k]≈cand[i]
+const i0=Math.max(0,-k),i1=Math.min(C.F,R.F-k),n=i1-i0;if(n<5)return{k,chroma:0,spec:0,cov:0,ccov:0,corr:0};
+let sc=0,ss=0,m=0,mr=0,rN=0,cN=0,cn=0;
+for(let f=0;f<R.F;f++)if(R.ch[f*12]+R.ch[f*12+1]+R.ch[f*12+2]+R.ch[f*12+3]+R.ch[f*12+4]+R.ch[f*12+5]+R.ch[f*12+6]+R.ch[f*12+7]+R.ch[f*12+8]+R.ch[f*12+9]+R.ch[f*12+10]+R.ch[f*12+11]!==0)rN++;
+for(let f=0;f<C.F;f++){let s=0;for(let j=0;j<12;j++)s+=C.ch[f*12+j];if(s!==0)cN++}
+for(let i=i0;i<i1;i++){const j=i+k;const c=cosv(R.ch,j*12,C.ch,i*12,12),s=cosv(R.bd,j*NB,C.bd,i*NB,NB);let a=0;for(let q=0;q<12;q++)a+=R.ch[j*12+q];let b=0;for(let q=0;q<12;q++)b+=C.ch[i*12+q];
+if(a===0||b===0)continue;sc+=c;ss+=s;cn++;if(c>.9)m++}
+const chroma=cn?sc/cn:0,spec=cn?ss/cn:0;
+// waveform correlation, refine ±H samples around k*H on up to 10 s of overlap
+const s0=k*H,ov0=Math.max(0,-s0),ov1=Math.min(cx.length,rx.length-s0),L=Math.min(ov1-ov0-2*H,10*SR);let corr=0;
+if(L>SR/2){const st=ov0+H+Math.floor((ov1-ov0-2*H-L)/2);let best=-2;for(let d=-H;d<=H;d++){let sa=0,sb=0,sab=0,saa=0,sbb=0;for(let i=0;i<L;i++){const a=rx[st+i+s0+d],b=cx[st+i];sa+=a;sb+=b;sab+=a*b;saa+=a*a;sbb+=b*b}
+const cov=sab-sa*sb/L,va=saa-sa*sa/L,vb=sbb-sb*sb/L,r=cov/Math.sqrt(va*vb+1e-12);if(r>best)best=r}corr=best}
+return{k,chroma,spec,corr,cov:rN?m/rN:0,ccov:cN?m/cN:0}}
+function classify(r,fh,ph){if(r.fh)return'Exact file identity';if(r.ph)return'Exact decoded-sample identity';
+if(r.corr>.95&&r.chroma>.97&&r.cov>.9)return'Highly similar';if(r.chroma>.9&&r.cov>.6)return'Similar musical content';
+if(r.ccov>.8&&r.chroma>.9&&r.cov<.8)return'Partial match';return'Weak / unrelated'}
+// io
+let ctx,cancel=false,rows=[],refInfo=null,sortK='chroma',sortD=-1,sel=null,refFile=null;
+const hex=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
+async function load(file){const buf=await file.arrayBuffer();const fh=hex(await crypto.subtle.digest('SHA-256',buf));
+let sr=null;const dv=new DataView(buf);if(buf.byteLength>28&&dv.getUint32(0)===0x52494646)sr=dv.getUint32(24,true);
+ctx=ctx||new AudioContext({sampleRate:SR});let ab;try{ab=await ctx.decodeAudioData(buf)}catch(e){throw new Error('Decode failed (unsupported or corrupt): '+file.name)}
+const x=new Float32Array(ab.length);for(let c=0;c<ab.numberOfChannels;c++){const d=ab.getChannelData(c);for(let i=0;i<x.length;i++)x[i]+=d[i]/ab.numberOfChannels}
+const ph=hex(await crypto.subtle.digest('SHA-256',x.buffer.slice(0)));
+const ext=(file.name.split('.').pop()||'').toLowerCase();
+return{x,fh,ph,dur:ab.duration,ch:ab.numberOfChannels,sr,codec:ext}}
+const sleep=()=>new Promise(r=>setTimeout(r));
+$('go').onclick=async()=>{const rf=$('ref').files[0];const cands=[...$('cf').files,...$('cd').files].filter(f=>/\.(wav|mp3|flac|ogg|opus|m4a|aac)$/i.test(f.name));
+if(!rf||!cands.length){$('st').textContent='Need a reference and at least one candidate.';return}
+cancel=false;rows=[];refFile=rf;render();const st=$('st');
+try{st.textContent='Decoding reference…';const R0=await load(rf);const R=features(R0.x);refInfo={name:rf.name,dur:R0.dur,x:R0.x};
+for(let i=0;i<cands.length;i++){if(cancel){st.textContent='Cancelled at '+i+'/'+cands.length;break}
+const f=cands[i];st.textContent=`Analyzing ${i+1}/${cands.length}: ${f.name}`;await sleep();
+try{const C0=await load(f);const C=features(C0.x);const r=compare(R,C,R0.x,C0.x);
+r.fh=C0.fh===R0.fh;r.ph=C0.ph===R0.ph&&C0.x.length===R0.x.length;
+rows.push({file:f,name:f.name,dur:C0.dur,codec:C0.codec,sr:C0.sr||'—',ch:C0.ch,chroma:r.chroma,spec:r.spec,corr:r.corr,off:r.k*H/SR,cov:r.cov,ccov:r.ccov,cls:classify(r)})}
+catch(e){rows.push({file:f,name:f.name,err:e.message,chroma:-1,spec:-1,corr:-1,off:0,cov:0,cls:'Error'})}
+render()}
+if(!cancel)st.textContent='Done: '+rows.length+' files.'}catch(e){st.innerHTML='<span class="e">'+e.message+'</span>'}};
+$('cancel').onclick=()=>cancel=true;
+const cols=[['name','File'],['dur','Dur s'],['codec','Codec'],['sr','Src Hz'],['chroma','Chroma'],['spec','Spectral'],['corr','Wave corr'],['off','Offset s'],['cov','Coverage'],['cls','Class']];
+function render(){$('t').tHead.innerHTML='<tr>'+cols.map(c=>`<th data-k="${c[0]}">${c[1]}${sortK===c[0]?(sortD>0?' ▲':' ▼'):''}</th>`).join('')+'</tr>';
+const s=[...rows].sort((a,b)=>{const x=a[sortK],y=b[sortK];return(typeof x==='string'?x.localeCompare(y):(x-y))*sortD});
+const f=v=>typeof v==='number'?v.toFixed(3):v;
+$('t').tBodies[0].innerHTML=s.map((r,i)=>`<tr class="r" data-i="${rows.indexOf(r)}">`+cols.map(c=>`<td>${c[0]==='dur'||c[0]==='off'?(r[c[0]]??0).toFixed(2):c[0]==='name'?r.name+(r.err?' ⚠ '+r.err:''):f(r[c[0]])}</td>`).join('')+'</tr>').join('');
+document.querySelectorAll('th').forEach(h=>h.onclick=()=>{const k=h.dataset.k;sortD=sortK===k?-sortD:-1;sortK=k;render()});
+document.querySelectorAll('tr.r').forEach(t=>t.onclick=()=>show(rows[t.dataset.i]))}
+function peaks(x,off){const W=900,p=new Float32Array(W);const per=Math.max(1,Math.floor(x.length/W));for(let i=0;i<W;i++){let m=0;const a=i*per;for(let j=0;j<per&&a+j<x.length;j++){const v=Math.abs(x[a+j]);if(v>m)m=v}p[i]=m}return p}
+async function show(r){if(!r||r.err||!refInfo)return;sel=r;$('vis').hidden=false;$('vt').textContent=r.name;const C=await load(r.file);
+const cv=$('cv'),g=cv.getContext('2d');g.clearRect(0,0,900,180);const total=Math.max(refInfo.dur,C.dur+Math.max(0,-r.off),refInfo.dur);
+const dr=(x,y0,off,col)=>{const p=peaks(x);g.fillStyle=col;const scale=900/Math.max(refInfo.dur,C.dur+Math.abs(r.off));
+const dur=x.length/SR;const w=dur*scale;for(let i=0;i<900;i++){const px=off*scale+i/900*w;const h=p[i]*38;g.fillRect(px,y0-h,1,2*h+1)}};
+dr(refInfo.x,45,0,'#2a6df4');dr(C.x,135,-r.off,'#e07a1a');
+// candidate at time t_c maps to ref time t_c+off → draw candidate starting at +off
+g.clearRect(0,90,900,90);dr(C.x,135,r.off,'#e07a1a')}
+let au;const play=f=>{if(au){au.pause();URL.revokeObjectURL(au.src)}au=new Audio(URL.createObjectURL(f));au.play()};
+$('pr').onclick=()=>refFile&&play(refFile);$('pc').onclick=()=>sel&&play(sel.file);$('ps').onclick=()=>au&&au.pause();
+function dl(n,t,m){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([t],{type:m}));a.download=n;a.click()}
+const exp=()=>rows.map(r=>({file:r.name,duration:r.dur,codec:r.codec,sourceSampleRate:r.sr,chroma:r.chroma,spectral:r.spec,waveformCorrelation:r.corr,offsetSeconds:r.off,coverage:r.cov,classification:r.cls,error:r.err||null}));
+$('json').onclick=()=>dl('audiomatch.json',JSON.stringify({algorithmVersion:VER,settings:{analysisSampleRate:SR,fft:N,hop:H,chromaBins:12,spectralBands:NB,alignment:'RMS-envelope FFT cross-correlation + ±1 hop waveform refinement'},reference:refInfo&&refInfo.name,results:exp()},null,1),'application/json');
+$('csv').onclick=()=>{const e=exp();if(!e.length)return;dl('audiomatch.csv',Object.keys(e[0]).join(',')+'\n'+e.map(o=>Object.values(o).map(v=>JSON.stringify(v??'')).join(',')).join('\n'),'text/csv')};
+render();
+</script></body></html>
